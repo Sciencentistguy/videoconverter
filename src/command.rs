@@ -4,6 +4,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crate::ARGS;
+use crate::external;
 use crate::input::FieldOrder;
 use crate::input::Stream;
 use crate::input::StreamMappings;
@@ -110,7 +111,10 @@ pub fn move_defaults_first(input_path: &Path, mappings: &mut StreamMappings) -> 
             .iter()
             .enumerate()
             .filter(|(_, stream)| {
-                stream.as_subtitle().and_then(|x| x.lang.as_deref()) == Some(lang)
+                stream
+                    .as_subtitle()
+                    .and_then(|x| x.lang.as_deref())
+                    .is_some_and(|x| external::same_language(x, lang))
             })
             .map(|(idx, _)| idx)
             .nth(ARGS.default_subtitle_stream)
@@ -410,6 +414,33 @@ pub fn generate_ffmpeg_command<P: AsRef<Path>>(
         // Then mark the first stream as default
         command.arg("-disposition:s:0");
         command.arg("default");
+    }
+
+    // Subtitle files have no tags of their own to be copied
+    for (i, subtitle) in mappings
+        .subtitle
+        .iter()
+        .filter_map(Stream::as_subtitle)
+        .enumerate()
+        .filter(|(_, subtitle)| subtitle.file != 0)
+    {
+        if let Some(lang) = &subtitle.lang {
+            command.arg(format!("-metadata:s:s:{i}"));
+            command.arg(format!("language={lang}"));
+        }
+        let flags = [
+            (defaults.subtitle && i == 0, "default"),
+            (subtitle.is_forced, "forced"),
+            (subtitle.is_hearing_impaired, "hearing_impaired"),
+        ];
+        let disposition = flags
+            .iter()
+            .filter_map(|&(set, flag)| set.then_some(flag))
+            .join("+");
+        if !disposition.is_empty() {
+            command.arg(format!("-disposition:s:{i}"));
+            command.arg(disposition);
+        }
     }
 
     // Map each stream from the input file

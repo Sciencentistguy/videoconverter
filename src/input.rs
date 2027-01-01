@@ -3,6 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::ARGS;
+use crate::external;
 use crate::interface::AudioReencodeType;
 use crate::interface::StreamRef;
 use crate::interface::VideoEncoder;
@@ -56,6 +57,7 @@ pub struct Subtitle {
     pub original_title: Option<String>,
     pub title: String,
     pub is_forced: bool,
+    pub is_hearing_impaired: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +197,7 @@ impl Stream {
             original_title,
             title,
             is_forced,
+            is_hearing_impaired: disposition.contains(Disposition::HEARING_IMPAIRED),
         })
     }
 
@@ -276,6 +279,28 @@ pub fn parse_stream_metadata(file: Input, fileno: usize) -> Result<Vec<Stream>> 
         .collect()
 }
 
+/// The streams of `path`, a subtitle file next to `video`, described by its name, as subtitle
+/// files have no tags of their own.
+pub fn parse_external_subtitle(video: &Path, path: &Path, fileno: usize) -> Result<Vec<Stream>> {
+    external::check_encoding(path)?;
+    let file =
+        ffmpeg::format::input(path).wrap_err_with(|| format!("Filepath: {}", path.display()))?;
+    let tags = external::tags(video, path);
+    let mut streams = parse_stream_metadata(file, fileno)?;
+    for stream in &mut streams {
+        if let Stream::Subtitle(subtitle) = stream {
+            subtitle.lang = tags.lang.map(str::to_owned);
+            subtitle.is_forced = tags.forced;
+            subtitle.is_hearing_impaired = tags.hearing_impaired;
+            subtitle.title = stream_title(None, tags.lang, tags.forced);
+            if tags.hearing_impaired {
+                subtitle.title.push_str(" [SDH]");
+            }
+        }
+    }
+    Ok(streams)
+}
+
 pub fn get_stream_mappings(parsed: &[Stream]) -> StreamMappings {
     let mut videos = Vec::new();
     let mut audios = Vec::new();
@@ -317,7 +342,10 @@ pub fn get_stream_mappings(parsed: &[Stream]) -> StreamMappings {
                 } else if ARGS.all_streams {
                     subtitles.push(Stream::Subtitle(x.clone()));
                 } else if let Some(lang) = x.lang.as_deref()
-                    && ARGS.subtitle_languages.iter().any(|x| x == lang)
+                    && ARGS
+                        .subtitle_languages
+                        .iter()
+                        .any(|x| external::same_language(x, lang))
                 {
                     subtitles.push(Stream::Subtitle(x.clone()));
                 }
@@ -460,18 +488,8 @@ fn stream_title(original_title: Option<&str>, lang: Option<&str>, is_forced: boo
 }
 
 fn get_full_langname(lang_code: &str) -> &str {
-    match lang_code {
-        "eng" => "English",
-        "spa" => "Spanish",
-        "fra" => "French",
-        "deu" => "German",
-        "ita" => "Italian",
-        "jpn" => "Japanese",
-        "chi" => "Chinese",
-        "rus" => "Russian",
-        other => {
-            warn!("Unknown language code: {}", other);
-            other
-        }
-    }
+    external::language_name(lang_code).unwrap_or_else(|| {
+        warn!("Unknown language code: {}", lang_code);
+        lang_code
+    })
 }

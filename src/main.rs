@@ -12,6 +12,7 @@ use std::{
 mod r#async;
 mod command;
 mod directory;
+mod external;
 mod input;
 mod interface;
 mod plan;
@@ -41,7 +42,6 @@ static TV_INFORMATION_REGEX: Lazy<Regex> =
 const EXEMPT_FILE_EXTENSIONS: [&str; 12] = [
     "clbin", "gif", "jpg", "md", "nfo", "png", "py", "rar", "sfv", "srr", "txt", "srt",
 ];
-const SUBTITLE_EXTS: [&str; 2] = ["ass", "srt"];
 
 fn main() -> Result<()> {
     color_eyre::install()?;
@@ -100,9 +100,15 @@ fn main() -> Result<()> {
 
             if let Some(output) = ARGS.output.get(i) {
                 if !path.is_file() {
-                    return Err(eyre!("--output needs a file input, not '{}'", path.display()));
+                    return Err(eyre!(
+                        "--output needs a file input, not '{}'",
+                        path.display()
+                    ));
                 }
-                if explicit_outputs.insert(path.clone(), output.clone()).is_some() {
+                if explicit_outputs
+                    .insert(path.clone(), output.clone())
+                    .is_some()
+                {
                     return Err(eyre!("Input '{}' is given twice", path.display()));
                 }
             }
@@ -203,27 +209,9 @@ fn main() -> Result<()> {
     let mut associated_subtitles: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
 
     for path in entries.iter().filter(|_| !ARGS.no_external_subs) {
-        let videofile_name = path
-            .file_stem()
-            .ok_or_else(|| eyre!("Input path '{}' has no filename", path.display()))?
-            .to_string_lossy();
-        let dir = path.parent().ok_or_else(|| eyre!("Shouldn't be /"))?;
-        for child in std::fs::read_dir(dir)? {
-            let child = child?.path();
-            if child.is_dir() {
-                continue;
-            }
-            let Some(name) = child.file_stem().map(|stem| stem.to_string_lossy()) else {
-                continue;
-            };
-            if name.starts_with(&*videofile_name)
-                && let Some(ext) = child.extension().map(|x| x.to_string_lossy())
-                && SUBTITLE_EXTS.contains(&&*ext.to_lowercase())
-            {
-                debug!(video_path=?path, subtitle_path=?child, "Found associated subtitle");
-                associated_subtitles.entry(path).or_default().push(child);
-            }
-        }
+        let subtitles = external::find(path)?;
+        debug!(video_path=?path, ?subtitles, "Found associated subtitles");
+        associated_subtitles.insert(path, subtitles);
     }
 
     let mut commands = Vec::with_capacity(entries.len());
@@ -261,10 +249,9 @@ fn main() -> Result<()> {
     }
 
     for (i, input_filepath) in entries.iter().enumerate() {
-        let associated_subs = associated_subtitles
-            .get(input_filepath.as_path())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
+        let found_subs = associated_subtitles
+            .remove(input_filepath.as_path())
+            .unwrap_or_default();
 
         let output_path = match (explicit_outputs.get(input_filepath), &output_dir) {
             (Some(output), _) => output.clone(),
@@ -304,14 +291,18 @@ fn main() -> Result<()> {
 
         let mut parsed = or_skip!(input::parse_stream_metadata(file, 0), input_filepath);
 
-        for (i, path) in associated_subs.iter().enumerate() {
-            let file = or_skip!(
-                ffmpeg::format::input(path).wrap_err_with(|| format!("Filepath: {}", path.display())),
-                input_filepath
-            );
-            let streams = or_skip!(input::parse_stream_metadata(file, i + 1), input_filepath);
-            parsed.extend_from_slice(&streams);
+        // A subtitle file that cannot be used is no reason not to convert the video.
+        let mut associated_subs = Vec::with_capacity(found_subs.len());
+        for path in found_subs {
+            match input::parse_external_subtitle(input_filepath, &path, associated_subs.len() + 1) {
+                Ok(streams) => {
+                    parsed.extend(streams);
+                    associated_subs.push(path);
+                }
+                Err(err) => eprintln!("WARNING: leaving out a subtitle file: {err:#}"),
+            }
         }
+        let associated_subs = associated_subs.as_slice();
 
         let mut stream_mappings = input::get_stream_mappings(&parsed);
         let codec_mappings = input::get_codec_mapping(&stream_mappings);
@@ -333,7 +324,13 @@ fn main() -> Result<()> {
         if ARGS.plan {
             println!(
                 "{}",
-                plan::describe(input_filepath, &output_path, mappings, codecs)
+                plan::describe(
+                    input_filepath,
+                    &output_path,
+                    associated_subs,
+                    mappings,
+                    codecs
+                )
             );
             continue;
         }
@@ -448,7 +445,10 @@ fn main() -> Result<()> {
 
     if ARGS.plan {
         if !errored_paths.is_empty() {
-            return Err(eyre!("{} input(s) could not be planned", errored_paths.len()));
+            return Err(eyre!(
+                "{} input(s) could not be planned",
+                errored_paths.len()
+            ));
         }
         return Ok(());
     }
